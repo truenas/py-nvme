@@ -14,6 +14,25 @@ from pxd cimport nvme
 
 NVME_DEFAULT_IOCTL_TIMEOUT_MS = 5000  # 5 seconds
 
+# Status Code Type 0h (Generic Command Status), Status Code 83h
+NVME_SC_RESERVATION_CONFLICT = 0x83
+# Status Code Type (bits 10:08) and Status Code (bits 07:00)
+NVME_SC_MASK = 0x7ff
+
+
+class NvmeError(OSError):
+    '''
+    Raised when an NVMe command fails. `status` is the NVMe status
+    returned by the controller, or None if the ioctl itself failed.
+    '''
+    def __init__(self, msg, status=None):
+        super().__init__(msg)
+        self.status = status
+
+    @property
+    def reservation_conflict(self):
+        return self.status is not None and (self.status & NVME_SC_MASK) == NVME_SC_RESERVATION_CONFLICT
+
 
 cdef class NvmeDevice(object):
 
@@ -103,8 +122,15 @@ cdef class NvmeDevice(object):
         pt.timeout_ms = NVME_DEFAULT_IOCTL_TIMEOUT_MS
         err = ioctl(self.fd, nvme.NVME_IOCTL_IO_CMD, &pt)
         if err < 0:
+            err = -errno
+        if err != 0:
+            # A positive value is the NVMe status of a failed command, in
+            # which case the buffer holds no valid data. Parsing it would
+            # report no registrants and no reservation.
             free(buffer)
-            raise OSError('Failed to issue ioctl')
+            if err < 0:
+                raise NvmeError(f'Failed to issue ioctl: {strerror(-err)}')
+            raise NvmeError(f'Reservation report failed with status 0x{err:x}', status=err)
 
         info = {}
         if eds:
@@ -187,6 +213,7 @@ cdef class NvmeDevice(object):
     def __submit_io(self, cur_key=0, new_key=0, cdw10=0, opcode=nvme.nvme_op_codes.nvme_cmd_resv_register):
         cdef nvme.nvme_passthru_cmd pt
         cdef uint64_t[2] payload = [nvme.htole64(cur_key), nvme.htole64(new_key)]
+        cdef int ret
 
         memset(&pt, 0, sizeof(pt))
         pt.opcode = opcode
@@ -195,14 +222,26 @@ cdef class NvmeDevice(object):
         pt.addr = <uint64_t><uintptr_t>payload
         pt.data_len = sizeof(payload)
         pt.timeout_ms = NVME_DEFAULT_IOCTL_TIMEOUT_MS
-        return not bool(ioctl(self.fd, nvme.NVME_IOCTL_IO_CMD, &pt))
+        ret = ioctl(self.fd, nvme.NVME_IOCTL_IO_CMD, &pt)
+        return -errno if ret < 0 else ret
+
+    def __check(self, ret, msg):
+        '''
+        `ret` is the value returned by `__submit_io`: 0 on success, negative
+        errno if the ioctl failed, otherwise the NVMe status of the failed
+        command.
+        '''
+        if ret < 0:
+            raise NvmeError(f'{msg}: {strerror(-ret)}')
+        elif ret > 0:
+            raise NvmeError(f'{msg}: status 0x{ret:x}', status=ret)
 
     def update_key(self, cur_key, new_key):
         '''
         Update an existing `cur_key` with a new `new_key`.
         '''
-        if not self.__submit_io(cur_key=cur_key, new_key=new_key, cdw10=(2 & 0x7)):
-            raise OSError(f'Failed to update current key {cur_key!r} with new key {new_key!r}')
+        ret = self.__submit_io(cur_key=cur_key, new_key=new_key, cdw10=(2 & 0x7))
+        self.__check(ret, f'Failed to update current key {cur_key!r} with new key {new_key!r}')
         return True
 
     def register_ignore_key(self, key):
@@ -213,7 +252,7 @@ cdef class NvmeDevice(object):
         ignore_existing_registration_key = (1 << 3)
         change_persist_thru_powerloss = (2 << 30)
         cdw10 = reservation_registration_action | ignore_existing_registration_key | change_persist_thru_powerloss
-        if not self.__submit_io(new_key=key, cdw10=cdw10):
+        if self.__submit_io(new_key=key, cdw10=cdw10):
             # NVMe reservation related commands have a notion of replace while scsi
             # does not. To make it even more confusing, we have drives that behave
             # differently (some succeed, some do not) when a request is sent to replace
@@ -225,8 +264,8 @@ cdef class NvmeDevice(object):
             # try a "replace and ignore"
             reservation_registration_action = (nvme.resv_register_action.replace & 0x7)
             cdw10 = reservation_registration_action | ignore_existing_registration_key | change_persist_thru_powerloss
-            if not self.__submit_io(new_key=key, cdw10=cdw10):
-                raise OSError(f'Failed to register, ignore and register, replace key {key!r}')
+            ret = self.__submit_io(new_key=key, cdw10=cdw10)
+            self.__check(ret, f'Failed to register, ignore and register, replace key {key!r}')
         return True
 
     def register_new_key(self, key):
@@ -237,8 +276,8 @@ cdef class NvmeDevice(object):
         ignore_existing_registration_key = 0
         change_persist_thru_powerloss = (2 << 30)
         cdw10 = reservation_registration_action | ignore_existing_registration_key | change_persist_thru_powerloss
-        if not self.__submit_io(new_key=key, cdw10=cdw10):
-            raise OSError(f'Failed to register new key {key!r}')
+        ret = self.__submit_io(new_key=key, cdw10=cdw10)
+        self.__check(ret, f'Failed to register new key {key!r}')
         return True
 
     def preempt_key(self, cur_key, pr_key):
@@ -249,8 +288,8 @@ cdef class NvmeDevice(object):
         reservation_acquire_action = (nvme.resv_acquire_action.preempt & 0x7)
         reservation_acquire_type = (nvme.resv_type.write_exclusive << 8)
         cdw10 = reservation_acquire_action | reservation_acquire_type
-        if not self.__submit_io(cur_key=pr_key, new_key=cur_key, cdw10=cdw10, opcode=opcode):
-            raise OSError(f'Failed to preempt current key {pr_key!r} with new key {cur_key!r}')
+        ret = self.__submit_io(cur_key=pr_key, new_key=cur_key, cdw10=cdw10, opcode=opcode)
+        self.__check(ret, f'Failed to preempt current key {cur_key!r} with new key {pr_key!r}')
         return True
 
     def reserve_key(self, key):
@@ -261,6 +300,6 @@ cdef class NvmeDevice(object):
         reservation_acquire_action = (nvme.resv_acquire_action.acquire & 0x7)
         reservation_acquire_type = (nvme.resv_type.write_exclusive << 8)
         cdw10 = reservation_acquire_action | reservation_acquire_type
-        if not self.__submit_io(cur_key=key, cdw10=cdw10, opcode=opcode):
-            raise OSError(f'Failed to reserve using key {key!r}')
+        ret = self.__submit_io(cur_key=key, cdw10=cdw10, opcode=opcode)
+        self.__check(ret, f'Failed to reserve using key {key!r}')
         return True
