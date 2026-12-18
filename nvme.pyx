@@ -84,7 +84,8 @@ cdef class NvmeDevice(object):
             cmd.data_len = 4096
             cmd.cdw10 = nvme.NVME_ID_CNS_CTRL
             cmd.timeout_ms = NVME_DEFAULT_IOCTL_TIMEOUT_MS
-            ret = ioctl(self.fd, nvme.NVME_IOCTL_ADMIN_CMD, &cmd)
+            with nogil:
+                ret = ioctl(self.fd, nvme.NVME_IOCTL_ADMIN_CMD, &cmd)
             if ret == 0:
                 # Check bit 0 of ctratt for 128-bit Host Identifier support
                 ctratt_value = nvme.le32toh(ctrl_data.ctratt)
@@ -120,9 +121,10 @@ cdef class NvmeDevice(object):
         pt.addr = <uint64_t><uintptr_t>buffer
         pt.data_len = size
         pt.timeout_ms = NVME_DEFAULT_IOCTL_TIMEOUT_MS
-        err = ioctl(self.fd, nvme.NVME_IOCTL_IO_CMD, &pt)
-        if err < 0:
-            err = -errno
+        with nogil:
+            err = ioctl(self.fd, nvme.NVME_IOCTL_IO_CMD, &pt)
+            if err < 0:
+                err = -errno
         if err != 0:
             # A positive value is the NVMe status of a failed command, in
             # which case the buffer holds no valid data. Parsing it would
@@ -222,8 +224,11 @@ cdef class NvmeDevice(object):
         pt.addr = <uint64_t><uintptr_t>payload
         pt.data_len = sizeof(payload)
         pt.timeout_ms = NVME_DEFAULT_IOCTL_TIMEOUT_MS
-        ret = ioctl(self.fd, nvme.NVME_IOCTL_IO_CMD, &pt)
-        return -errno if ret < 0 else ret
+        with nogil:
+            ret = ioctl(self.fd, nvme.NVME_IOCTL_IO_CMD, &pt)
+            if ret < 0:
+                ret = -errno
+        return ret
 
     def __check(self, ret, msg):
         '''
